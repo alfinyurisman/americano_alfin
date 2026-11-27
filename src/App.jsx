@@ -132,6 +132,159 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
       // comparison the way `sort(() => Math.random()-0.5)` would (which
       // can't reliably split up two candidates who are tied with each other
       // on every factor, like two players who joined at the same time).
+      // 2:2 balanced rotation. When the pool is EXACTLY twice the court
+      // capacity (8 on 1 court, 16 on 2, ...) and last round used the full
+      // capacity, the wait-time rule alone degenerates into either a rigid
+      // A/B lock (nobody ever mixes) or uneven "3 stay / 1 new" carry-overs
+      // that make one player sit out 3 rounds while others play 3 straight.
+      // Instead: exactly HALF of this round's players are kept from last
+      // round's active group and HALF come from last round's resting group
+      // — everyone plays 2 rounds then rests 2, and the partner/opponent
+      // variety cost still decides WHICH half within each group. Who is
+      // kept/swapped is ranked first by fairness (longest-waiting resters
+      // in, players already on a 2-round streak out); the cost trial only
+      // breaks genuine ties.
+      let balancedActive = null;
+      let clumpEligible = [];
+      // Late arrival: someone who joins after others have already played
+      // gets priority treatment for exactly two rounds — they play the
+      // first round after arriving AND the one right after it — and both
+      // of those rounds fill the remaining slots in strict wait-time order
+      // (no variety-driven swapping of a long-waiting player for someone who
+      // just played). After that they simply rejoin the normal rotation, in
+      // which they're the first pick to sit out again (they've played the
+      // most recently). Applies to any player/court combination.
+      let lateActive = null;
+      {
+        const maxPC = Math.max(...poolIds.map((id) => playCount[id] || 0));
+        const anyPlayedBefore = poolIds.some((id) => lastPlayed[id] >= 0);
+        const lateFirst = anyPlayedBefore ? poolIds.filter((id) => lastPlayed[id] === -1 && (restCount[id] || 0) === 0) : [];
+        const lateSecond =
+          maxPC >= 2
+            ? poolIds.filter(
+                (id) => (playCount[id] || 0) === 1 && (restCount[id] || 0) === 0 && lastPlayed[id] === globalR - 1
+              )
+            : [];
+        let priority = [...lateFirst, ...lateSecond];
+        if (priority.length > 0 && globalR > 0) {
+          if (priority.length > poolCapacity) priority = priority.slice(0, poolCapacity);
+          const prioSet = new Set(priority);
+          const need = poolCapacity - priority.length;
+          if (need <= 0) {
+            lateActive = priority;
+          } else {
+            const others = shuffleArray(poolIds.filter((id) => !prioSet.has(id))).sort(
+              (a, b) => globalR - lastPlayed[b] - (globalR - lastPlayed[a])
+            );
+            const cutW = globalR - lastPlayed[others[need - 1]];
+            const sure = others.filter((id) => globalR - lastPlayed[id] > cutW);
+            const ties = others.filter((id) => globalR - lastPlayed[id] === cutW);
+            const needTies = need - sure.length;
+            const minPlayHere = Math.min(...poolIds.map((id) => playCount[id] || 0));
+            let bestL = null;
+            let bestLCost = Infinity;
+            for (let st = 0; st < 60; st++) {
+              const cand = [...priority, ...sure, ...shuffleArray(ties).slice(0, needTies)];
+              let cost = 0;
+              for (let x = 0; x < cand.length; x++) {
+                for (let y = x + 1; y < cand.length; y++) {
+                  cost += (partner[cand[x]][cand[y]] || 0) * 10 + (opp[cand[x]][cand[y]] || 0);
+                }
+              }
+              cand.forEach((id) => {
+                cost += 25 * ((playCount[id] || 0) - minPlayHere);
+              });
+              if (cost < bestLCost) {
+                bestLCost = cost;
+                bestL = cand;
+              }
+            }
+            lateActive = bestL;
+            dbg.activeCost = bestLCost;
+          }
+          dbg.activeSelection = "late-arrival-priority";
+          dbg.latePriority = [...priority];
+        }
+      }
+      if (!lateActive && poolCapacity >= 2 && poolCapacity % 2 === 0 && poolN === poolCapacity * 2 && globalR > 0) {
+        const justPlayed = poolIds.filter((id) => lastPlayed[id] === globalR - 1);
+        const restedLast = poolIds.filter((id) => lastPlayed[id] !== globalR - 1);
+        const half = poolCapacity / 2;
+        if (justPlayed.length === poolCapacity && restedLast.length === poolCapacity) {
+          const combos = (arr, k) => {
+            const out = [];
+            const rec = (start, cur) => {
+              if (cur.length === k) { out.push([...cur]); return; }
+              for (let x = start; x < arr.length; x++) { cur.push(arr[x]); rec(x + 1, cur); cur.pop(); }
+            };
+            rec(0, []);
+            return out;
+          };
+          // Fairness penalties keep the rotation honest (nobody plays a 3rd
+          // straight round, nobody who has waited long gets skipped again)
+          // but are finite, so partner/opponent variety can still choose
+          // WHICH two stay and WHICH two come in — a rigid "same pair always
+          // stays" cycle would otherwise recombine the same 4-6 pairs.
+          const STREAK_PEN = 60;
+          const WAIT_PEN = 60;
+          const minPoolPlay = Math.min(...poolIds.map((id) => playCount[id] || 0));
+          let bestB = null;
+          let bestBCost = Infinity;
+          // A late arrival who has just finished their two priority rounds
+          // is the first one to sit out — never "kept" for a third round.
+          const maxPCb = Math.max(...poolIds.map((id) => playCount[id] || 0));
+          const keepPool = justPlayed.filter(
+            (id) => !((playCount[id] || 0) === 2 && (restCount[id] || 0) === 0 && maxPCb >= 3)
+          );
+          const keepCombos = combos(keepPool.length >= half ? keepPool : justPlayed, half);
+          const inCombos = combos(restedLast, half);
+          for (const kc of keepCombos) {
+            let pen = 0;
+            kc.forEach((id) => { if ((consecutivePlays[id] || 0) >= 2) pen += STREAK_PEN * ((consecutivePlays[id] || 0) - 1); });
+            for (const ic of inCombos) {
+              let pen2 = pen;
+              const inSet = new Set(ic);
+              restedLast.forEach((id) => {
+                const w = globalR - lastPlayed[id];
+                if (!inSet.has(id) && w >= 3) pen2 += WAIT_PEN * (w - 2);
+              });
+              const cand = [...kc, ...ic];
+              let cost = pen2;
+              if (cand.length === 4) {
+                // One court: score the best of the three ways this foursome
+                // can actually split into teams (the split the court will
+                // use), not the sum over all six pairs — a group whose pairs
+                // were mostly partners-before is still fine if ONE split of
+                // it is brand new.
+                const [q0, q1, q2, q3] = cand;
+                const splitCost = (a1, a2, b1, b2) =>
+                  (partner[a1][a2] || 0) * 10 + (partner[b1][b2] || 0) * 10 +
+                  (opp[a1][b1] || 0) + (opp[a1][b2] || 0) + (opp[a2][b1] || 0) + (opp[a2][b2] || 0);
+                cost += Math.min(splitCost(q0, q1, q2, q3), splitCost(q0, q2, q1, q3), splitCost(q0, q3, q1, q2));
+              } else {
+                for (let x = 0; x < cand.length; x++) {
+                  for (let y = x + 1; y < cand.length; y++) {
+                    cost += (partner[cand[x]][cand[y]] || 0) * 10 + (opp[cand[x]][cand[y]] || 0);
+                  }
+                }
+              }
+              cand.forEach((id) => {
+                cost += 25 * ((playCount[id] || 0) - minPoolPlay);
+              });
+              cost += Math.random() * 0.5; // random tie-break
+              if (cost < bestBCost) { bestBCost = cost; bestB = cand; }
+            }
+          }
+          balancedActive = bestB;
+          dbg.activeSelection = "balanced-2:2";
+          dbg.activeCost = bestBCost;
+        }
+      }
+      if (lateActive) {
+        active = lateActive;
+      } else if (balancedActive) {
+        active = balancedActive;
+      } else {
       const shuffledIds = shuffleArray(poolIds);
       const sorted = [...shuffledIds].sort((a, b) => {
         const waitA = globalR - lastPlayed[a];
@@ -174,7 +327,7 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
       // for a tier0 candidate actually helps. If it doesn't help, nothing
       // changes. Debt bookkeeping after `active` is finalized guarantees
       // nobody who gets bumped this way waits more than one extra round.
-      let clumpEligible = [];
+      clumpEligible = [];
       if (poolCapacity <= 4 && guaranteed.length >= 3) {
         const topWait = globalR - lastPlayed[guaranteed[0]];
         const tiedAtTop = guaranteed.filter((id) => globalR - lastPlayed[id] === topWait);
@@ -246,12 +399,29 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
           }
         }
       }
+      // The round after a late arrival's two priority rounds: they've played
+      // the most recently and are the natural pick to sit out, so keep them
+      // out of the flex pool (unless that would leave too few candidates).
+      {
+        const maxPC2 = Math.max(...poolIds.map((id) => playCount[id] || 0));
+        const justFinishedPriority = flexCandidates.filter(
+          (id) => (playCount[id] || 0) === 2 && (restCount[id] || 0) === 0 && lastPlayed[id] === globalR - 1 && maxPC2 >= 3
+        );
+        if (justFinishedPriority.length > 0) {
+          const without = flexCandidates.filter((id) => !justFinishedPriority.includes(id));
+          if (without.length >= neededFromFlex) {
+            flexCandidates = without;
+            dbg.lateExcluded = justFinishedPriority;
+          }
+        }
+      }
       dbg.flexCandidates = [...flexCandidates];
 
       if (flexCandidates.length <= neededFromFlex) {
         active = [...guaranteed, ...flexCandidates];
         dbg.activeSelection = "deterministic"; // no choice to make — everyone in flexCandidates was needed
       } else {
+        const minPoolPlay = Math.min(...poolIds.map((id) => playCount[id] || 0));
         let bestActive = null;
         let bestActiveCost = Infinity;
         for (let st = 0; st < 60; st++) {
@@ -281,6 +451,21 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
           const avgFairShare =
             candidateActive.reduce((s, id) => s + fairShare(id), 0) / candidateActive.length;
           cost += avgFairShare * 150;
+          // Soft preference against long unbroken streaks: among players who
+          // are otherwise equally due a rest, the one who has been on court
+          // the most rounds in a row is the one who sits out.
+          candidateActive.forEach((id) => {
+            const streak = consecutivePlays[id] || 0;
+            if (streak > 2) cost += 60 * (streak - 2);
+          });
+          // Late arrivals / anyone who has played fewer matches so far sit out
+          // LAST among otherwise-equal candidates: each extra match someone
+          // has already played makes them a slightly better pick to rest.
+          // Tie-break only — it never overrides wait-time order, and it
+          // doesn't try to equalize totals, just the order of who rests.
+          candidateActive.forEach((id) => {
+            cost += 25 * ((playCount[id] || 0) - minPoolPlay);
+          });
           if (cost < bestActiveCost) {
             bestActiveCost = cost;
             bestActive = candidateActive;
@@ -289,6 +474,7 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
         active = bestActive;
         dbg.activeSelection = "trial";
         dbg.activeCost = bestActiveCost;
+      }
       }
       if (fixedPlayerIds.size > 0) active = [...fixedPlayerIds, ...active];
 
@@ -3069,6 +3255,7 @@ function AmericanoPadel() {
   const [pendingDuplicateAdd, setPendingDuplicateAdd] = useState(null); // {name} | null -- triggers DuplicateNameConfirmModal
   const [pendingDuplicateApproval, setPendingDuplicateApproval] = useState(null); // {reqId, name} | null
   const [pendingReshuffleChoice, setPendingReshuffleChoice] = useState(null); // boundary round index, or null when not showing
+  const [reshuffleUndo, setReshuffleUndo] = useState(null); // { engine, scores } as they were just before the last reshuffle
   const [bulkInput, setBulkInput] = useState("");
   const [courts, setCourts] = useState(1);
   const [mode, setMode] = useState("duration"); // duration | rounds
@@ -4730,6 +4917,7 @@ function AmericanoPadel() {
 
   const runReshuffle = async (preserveCurrentRound) => {
     setPendingReshuffleChoice(null);
+    const beforeReshuffle = engine ? { engine, scores } : null;
     try {
       // Awaited on purpose: this used to fire-and-forget, so clicking
       // Reshuffle rapidly several times in a row (easy to do when hunting
@@ -4740,6 +4928,7 @@ function AmericanoPadel() {
       // change (e.g. a just-deleted player) made moments before.
       const saved = await handleAdjustScheduleInner(players, undefined, preserveCurrentRound);
       if (saved) {
+        if (beforeReshuffle) setReshuffleUndo(beforeReshuffle);
         logActivity(
           preserveCurrentRound
             ? "Reshuffle sisa jadwal (ronde yang sedang berjalan TIDAK ikut diacak, ronde setelahnya diacak ulang)"
@@ -4754,6 +4943,19 @@ function AmericanoPadel() {
           "\n\nJadwal belum diubah, coba lagi atau kirim screenshot pesan ini."
       );
     }
+  };
+
+  // Puts the schedule back exactly as it was before the last reshuffle —
+  // so hunting for a nicer-looking arrangement by reshuffling repeatedly
+  // never loses an arrangement the host liked better a moment ago.
+  const handleUndoReshuffle = () => {
+    if (!reshuffleUndo) return;
+    const prev = reshuffleUndo;
+    setEngine(prev.engine);
+    setScores(prev.scores);
+    persist({ engine: prev.engine, scores: prev.scores });
+    logActivity("Reshuffle DIBATALKAN — jadwal dikembalikan ke susunan sebelum reshuffle terakhir");
+    setReshuffleUndo(null);
   };
 
   // HOST or CO-HOST: appends one extra manually-composed match/round once
@@ -6793,6 +6995,24 @@ function AmericanoPadel() {
           }}
           onCancel={() => setPendingDuplicateApproval(null)}
         />
+      )}
+      {reshuffleUndo && screen === "session" && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 bg-slate-800 border border-slate-600 rounded-full pl-4 pr-2 py-2 shadow-xl max-w-[92vw]">
+          <span className="text-xs text-slate-300">Jadwal diacak ulang</span>
+          <button
+            onClick={handleUndoReshuffle}
+            className="px-3 py-1.5 rounded-full text-xs font-bold text-slate-950 bg-lime-300"
+          >
+            Kembalikan susunan lama
+          </button>
+          <button
+            onClick={() => setReshuffleUndo(null)}
+            className="w-7 h-7 rounded-full text-slate-400 text-sm"
+            aria-label="Tutup"
+          >
+            ✕
+          </button>
+        </div>
       )}
       {pendingReshuffleChoice !== null && (
         <ReshuffleChoiceModal
