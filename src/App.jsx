@@ -3255,7 +3255,6 @@ function AmericanoPadel() {
   const [pendingDuplicateAdd, setPendingDuplicateAdd] = useState(null); // {name} | null -- triggers DuplicateNameConfirmModal
   const [pendingDuplicateApproval, setPendingDuplicateApproval] = useState(null); // {reqId, name} | null
   const [pendingReshuffleChoice, setPendingReshuffleChoice] = useState(null); // boundary round index, or null when not showing
-  const [reshuffleUndo, setReshuffleUndo] = useState(null); // { engine, scores } as they were just before the last reshuffle
   const [bulkInput, setBulkInput] = useState("");
   const [courts, setCourts] = useState(1);
   const [mode, setMode] = useState("duration"); // duration | rounds
@@ -4917,7 +4916,6 @@ function AmericanoPadel() {
 
   const runReshuffle = async (preserveCurrentRound) => {
     setPendingReshuffleChoice(null);
-    const beforeReshuffle = engine ? { engine, scores } : null;
     try {
       // Awaited on purpose: this used to fire-and-forget, so clicking
       // Reshuffle rapidly several times in a row (easy to do when hunting
@@ -4928,7 +4926,6 @@ function AmericanoPadel() {
       // change (e.g. a just-deleted player) made moments before.
       const saved = await handleAdjustScheduleInner(players, undefined, preserveCurrentRound);
       if (saved) {
-        if (beforeReshuffle) setReshuffleUndo(beforeReshuffle);
         logActivity(
           preserveCurrentRound
             ? "Reshuffle sisa jadwal (ronde yang sedang berjalan TIDAK ikut diacak, ronde setelahnya diacak ulang)"
@@ -4943,19 +4940,6 @@ function AmericanoPadel() {
           "\n\nJadwal belum diubah, coba lagi atau kirim screenshot pesan ini."
       );
     }
-  };
-
-  // Puts the schedule back exactly as it was before the last reshuffle —
-  // so hunting for a nicer-looking arrangement by reshuffling repeatedly
-  // never loses an arrangement the host liked better a moment ago.
-  const handleUndoReshuffle = () => {
-    if (!reshuffleUndo) return;
-    const prev = reshuffleUndo;
-    setEngine(prev.engine);
-    setScores(prev.scores);
-    persist({ engine: prev.engine, scores: prev.scores });
-    logActivity("Reshuffle DIBATALKAN — jadwal dikembalikan ke susunan sebelum reshuffle terakhir");
-    setReshuffleUndo(null);
   };
 
   // HOST or CO-HOST: appends one extra manually-composed match/round once
@@ -6995,24 +6979,6 @@ function AmericanoPadel() {
           }}
           onCancel={() => setPendingDuplicateApproval(null)}
         />
-      )}
-      {reshuffleUndo && screen === "session" && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 bg-slate-800 border border-slate-600 rounded-full pl-4 pr-2 py-2 shadow-xl max-w-[92vw]">
-          <span className="text-xs text-slate-300">Jadwal diacak ulang</span>
-          <button
-            onClick={handleUndoReshuffle}
-            className="px-3 py-1.5 rounded-full text-xs font-bold text-slate-950 bg-lime-300"
-          >
-            Kembalikan susunan lama
-          </button>
-          <button
-            onClick={() => setReshuffleUndo(null)}
-            className="w-7 h-7 rounded-full text-slate-400 text-sm"
-            aria-label="Tutup"
-          >
-            ✕
-          </button>
-        </div>
       )}
       {pendingReshuffleChoice !== null && (
         <ReshuffleChoiceModal
