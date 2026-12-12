@@ -32,6 +32,176 @@ function shuffleArray(arr) {
   return a;
 }
 
+// ---------------------------------------------------------------------------
+// 8 PLAYERS / 1 COURT BLOCK PATTERN (Americano)
+//
+// With exactly 8 players on a single court the schedule runs in blocks of 4
+// matches:
+//   M1: group X (4 players)        M2: the other 4
+//   M3: 2 from M1 + 2 from M2      M4: the remaining 4
+// Everyone plays exactly twice per block, nobody rests or plays more than 2
+// matches in a row, and every new block re-picks the groups/pairs to keep
+// partners and opponents fresh (12 matches with no repeated partner).
+//
+// The block position is never stored separately — it is always re-derived
+// from the actual rounds (computeBlock8State), so Adjust/Reshuffle/edits
+// simply continue from wherever the real schedule stands. A round that
+// doesn't fit the pattern (manual edit, old-style schedule) is treated as
+// the M1 of a fresh block. state.phase is the position of the NEXT match
+// (0 = new block, 1 = M2, 2 = M3, 3 = M4).
+// ---------------------------------------------------------------------------
+function block8Key(ids) {
+  return [...ids].sort().join("|");
+}
+
+function advanceBlock8(state, key, players4) {
+  const set = new Set(players4);
+  const restart = { key, phase: 1, g1: [...players4], g3: null };
+  if (!state || state.key !== key || state.phase === 0) return restart;
+  if (state.phase === 1) {
+    return state.g1.some((id) => set.has(id)) ? restart : { key, phase: 2, g1: state.g1, g3: null };
+  }
+  if (state.phase === 2) {
+    const fromG1 = state.g1.filter((id) => set.has(id)).length;
+    return fromG1 === 2 ? { key, phase: 3, g1: state.g1, g3: [...players4] } : restart;
+  }
+  return state.g3 && !state.g3.some((id) => set.has(id)) ? { key, phase: 0, g1: null, g3: null } : restart;
+}
+
+function computeBlock8State(rounds) {
+  let state = null;
+  (rounds || []).forEach((rd) => {
+    if (!rd || !Array.isArray(rd.courts) || rd.courts.length !== 1 || !rd.courts[0]) {
+      state = null;
+      return;
+    }
+    const c = rd.courts[0];
+    const onCourt = [...(c.team1 || []), ...(c.team2 || [])];
+    const all = [...onCourt, ...(rd.resting || [])];
+    if (onCourt.length !== 4 || all.length !== 8 || new Set(all).size !== 8) {
+      state = null;
+      return;
+    }
+    state = advanceBlock8(state, block8Key(all), onCourt);
+  });
+  return state;
+}
+
+function block8Combos(arr, k) {
+  const out = [];
+  const rec = (start, cur) => {
+    if (cur.length === k) { out.push([...cur]); return; }
+    for (let x = start; x < arr.length; x++) { cur.push(arr[x]); rec(x + 1, cur); cur.pop(); }
+  };
+  rec(0, []);
+  return out;
+}
+
+// Local copy of partner/opp for the 8 players, so look-ahead can simulate
+// future matches without touching the real history.
+function block8CloneHist(ids, partner, opp) {
+  const P = {};
+  const O = {};
+  ids.forEach((a) => {
+    P[a] = {};
+    O[a] = {};
+    ids.forEach((b) => {
+      if (a !== b) {
+        P[a][b] = (partner[a] && partner[a][b]) || 0;
+        O[a][b] = (opp[a] && opp[a][b]) || 0;
+      }
+    });
+  });
+  return { P, O };
+}
+
+function block8BestSplit(g, H) {
+  const [a, b, c, d] = g;
+  const opts = [
+    [[a, b], [c, d]],
+    [[a, c], [b, d]],
+    [[a, d], [b, c]],
+  ];
+  let best = null;
+  let bestCost = Infinity;
+  for (const [t1, t2] of opts) {
+    const cost =
+      H.P[t1[0]][t1[1]] * 10 + H.P[t2[0]][t2[1]] * 10 +
+      H.O[t1[0]][t2[0]] + H.O[t1[0]][t2[1]] + H.O[t1[1]][t2[0]] + H.O[t1[1]][t2[1]];
+    if (cost < bestCost) { bestCost = cost; best = [t1, t2]; }
+  }
+  // Same 4 people on court again (even re-split) feels repetitive, so also
+  // count how often each pair in the group has already shared a court.
+  let together = 0;
+  for (let i = 0; i < 4; i++) {
+    for (let j = i + 1; j < 4; j++) together += H.P[g[i]][g[j]] + H.O[g[i]][g[j]];
+  }
+  return { cost: bestCost + together * 8, split: best };
+}
+
+function block8Apply(H, split, delta) {
+  const [t1, t2] = split;
+  H.P[t1[0]][t1[1]] += delta; H.P[t1[1]][t1[0]] += delta;
+  H.P[t2[0]][t2[1]] += delta; H.P[t2[1]][t2[0]] += delta;
+  t1.forEach((x) => t2.forEach((y) => { H.O[x][y] += delta; H.O[y][x] += delta; }));
+}
+
+// Cost of playing group g3 then its complement g4, given history H.
+function block8CrossCost(g3, g4, H) {
+  const s3 = block8BestSplit(g3, H);
+  block8Apply(H, s3.split, 1);
+  const s4 = block8BestSplit(g4, H);
+  block8Apply(H, s3.split, -1);
+  return s3.cost + s4.cost;
+}
+
+// M3: best "2 from M1 + 2 from M2" group, looking ahead to M4.
+function chooseBlock8Cross(g1, g2, H) {
+  let best = null;
+  let bestCost = Infinity;
+  for (const a of block8Combos(g1, 2)) {
+    for (const b of block8Combos(g2, 2)) {
+      const g3 = [...a, ...b];
+      const g4 = [...g1, ...g2].filter((id) => !g3.includes(id));
+      const cost = block8CrossCost(g3, g4, H) + Math.random() * 0.5;
+      if (cost < bestCost) { bestCost = cost; best = g3; }
+    }
+  }
+  return { group: best, cost: bestCost };
+}
+
+// M1 of a new block: try every way to split the 8 into M1/M2 and look ahead
+// through M3/M4 so the whole block is as fresh as possible. Also keeps the
+// rest pattern fair across blocks: someone who has already waited 2+ matches
+// goes into M1 (not M2), and players from the previous match lean to M2.
+function chooseBlock8Start(ids, H, lastPlayed, globalR) {
+  const anyPlayed = ids.some((id) => lastPlayed[id] >= 0);
+  let best = null;
+  let bestCost = Infinity;
+  for (const g1 of block8Combos(ids, 4)) {
+    const g2 = ids.filter((id) => !g1.includes(id));
+    let pen = 0;
+    g2.forEach((id) => {
+      const lp = lastPlayed[id];
+      const waited = lp === -1 ? (anyPlayed ? 99 : 0) : globalR - lp;
+      if (waited >= 2) pen += 20;
+    });
+    g1.forEach((id) => {
+      if (lastPlayed[id] === globalR - 1) pen += 3;
+    });
+    const s1 = block8BestSplit(g1, H);
+    block8Apply(H, s1.split, 1);
+    const s2 = block8BestSplit(g2, H);
+    block8Apply(H, s2.split, 1);
+    const cross = chooseBlock8Cross(g1, g2, H);
+    block8Apply(H, s2.split, -1);
+    block8Apply(H, s1.split, -1);
+    const cost = pen + s1.cost + s2.cost + cross.cost;
+    if (cost < bestCost) { bestCost = cost; best = g1; }
+  }
+  return { group: best, cost: bestCost };
+}
+
 // fixedFirstRoundCourts: optional array of {courtIdx, team1, team2} — courts
 // that MUST appear exactly as given, at their original index, in round 0 of
 // THIS generation call. Exists specifically for regenerating a round that
@@ -77,6 +247,8 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
   // cost-optimal, occasionally stringing together 6-8 consecutive rounds
   // with no break at all. Capped at 4 in a row below.
   const consecutivePlays = seed && seed.consecutivePlays ? { ...seed.consecutivePlays } : {};
+  // Position inside the 8-player/1-court block pattern (see chooseBlock8Start).
+  let block8 = seed && seed.block8 ? seed.block8 : null;
 
   playerIds.forEach((id) => {
     if (playCount[id] === undefined) playCount[id] = 0;
@@ -125,6 +297,32 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
     const dbg = { round: globalR, waitTimes: {} };
     playerIds.forEach((id) => (dbg.waitTimes[id] = globalR - lastPlayed[id]));
 
+    // 8 players on exactly 1 court: follow the block-of-4 pattern instead of
+    // the general wait-time rotation.
+    let blockActive = null;
+    if (n === 8 && usableCourts === 1 && fixedCourtsThisRound.length === 0) {
+      const key8 = block8Key(playerIds);
+      const st = block8 && block8.key === key8 ? block8 : null;
+      const phase = st ? st.phase : 0;
+      if (phase === 1) {
+        blockActive = playerIds.filter((id) => !st.g1.includes(id));
+      } else if (phase === 2) {
+        const H = block8CloneHist(playerIds, partner, opp);
+        const g2 = playerIds.filter((id) => !st.g1.includes(id));
+        const pick = chooseBlock8Cross(st.g1, g2, H);
+        blockActive = pick.group;
+        dbg.activeCost = pick.cost;
+      } else if (phase === 3) {
+        blockActive = playerIds.filter((id) => !st.g3.includes(id));
+      } else {
+        const H = block8CloneHist(playerIds, partner, opp);
+        const pick = chooseBlock8Start(playerIds, H, lastPlayed, globalR);
+        blockActive = pick.group;
+        dbg.activeCost = pick.cost;
+      }
+      dbg.block8Phase = phase;
+    }
+
     if (numResting > 0) {
       // Pre-shuffle once, then sort by wait using a STABLE sort (guaranteed
       // by the JS spec since ES2019) — this preserves the shuffle's random
@@ -166,7 +364,7 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
               )
             : [];
         let priority = [...lateFirst, ...lateSecond];
-        if (priority.length > 0 && globalR > 0) {
+        if (!blockActive && priority.length > 0 && globalR > 0) {
           if (priority.length > poolCapacity) priority = priority.slice(0, poolCapacity);
           const prioSet = new Set(priority);
           const need = poolCapacity - priority.length;
@@ -206,7 +404,7 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
           dbg.latePriority = [...priority];
         }
       }
-      if (!lateActive && poolCapacity >= 2 && poolCapacity % 2 === 0 && poolN === poolCapacity * 2 && globalR > 0) {
+      if (!blockActive && !lateActive && poolCapacity >= 2 && poolCapacity % 2 === 0 && poolN === poolCapacity * 2 && globalR > 0) {
         const justPlayed = poolIds.filter((id) => lastPlayed[id] === globalR - 1);
         const restedLast = poolIds.filter((id) => lastPlayed[id] !== globalR - 1);
         const half = poolCapacity / 2;
@@ -280,7 +478,10 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
           dbg.activeCost = bestBCost;
         }
       }
-      if (lateActive) {
+      if (blockActive) {
+        active = blockActive;
+        dbg.activeSelection = "block8";
+      } else if (lateActive) {
         active = lateActive;
       } else if (balancedActive) {
         active = balancedActive;
@@ -587,11 +788,17 @@ function generateSchedule(playerIds, courtsInput, numRounds, seed, roundOffset =
       [a, b, c, d].forEach((id) => (playCount[id] += 1));
     });
 
+    if (n === 8 && usableCourts === 1 && courtsResult[0]) {
+      block8 = advanceBlock8(block8, block8Key(playerIds), [...courtsResult[0].team1, ...courtsResult[0].team2]);
+    } else {
+      block8 = null;
+    }
+
     debugTrace.push(dbg);
     roundsData.push({ resting, courts: courtsResult });
   }
 
-  return { roundsData, playCount, restCount, partner, opp, usableCourts, lastPlayed, skipDebt, debugTrace, consecutivePlays };
+  return { roundsData, playCount, restCount, partner, opp, usableCourts, lastPlayed, skipDebt, debugTrace, consecutivePlays, block8 };
 }
 
 // Fixed Partner mode: partners are fixed pairs decided by the host up front
@@ -4761,6 +4968,7 @@ function AmericanoPadel() {
           skipDebt: part.skipDebt,
           consecutivePlays: part.consecutivePlays,
           debugTrace: part.debugTrace,
+          block8: part.block8,
         };
         lastPart = part;
       });
@@ -5054,6 +5262,7 @@ function AmericanoPadel() {
       lastPlayed: engine.lastPlayed || {},
       skipDebt: engine.skipDebt || {},
       debugTrace: engine.debugTrace || [],
+      block8: computeBlock8State(engine.roundsData),
     };
     const part = generateSchedule(ids, courts, n, seed, engine.roundsData.length);
     const newRoundsData = [...engine.roundsData, ...part.roundsData];
@@ -5658,6 +5867,7 @@ function AmericanoPadel() {
           skipDebt: part.skipDebt,
           consecutivePlays: part.consecutivePlays,
           debugTrace: part.debugTrace,
+          block8: part.block8,
         };
         lastPart = part;
       });
@@ -5853,6 +6063,8 @@ function AmericanoPadel() {
         );
       });
     });
+    // Where the 8-player/1-court block pattern stands after these rounds.
+    seed.block8 = computeBlock8State(roundsToReplay);
     return seed;
   };
 
